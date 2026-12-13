@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Drone Show</title>
+<meta name="claude:search" content="A night-sky drone light show in the browser. Upload a photo and a swarm of glowing particles launches, spins into a vortex, forms a glowing sphere, then morphs into a crisp, high-detail particle portrait of your photo, with fireworks, twinkling stars and a city skyline. Also known as a particle portrait or light-show animation.">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<style>
+:root{--bg:#03040b;--fg:#dfe3ff;--muted:#8a90b8;--accent:#b79bff;--panel:rgba(14,16,34,.82);box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+html,body{height:100%;margin:0;background:var(--bg);color:var(--fg);font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;overflow:hidden}
+canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
+#hud{position:fixed;top:env(safe-area-inset-top,0px);left:0;right:0;display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding:8px 10px;font-size:12px;color:var(--muted);z-index:2;pointer-events:none}
+#hud b{color:var(--fg);margin-right:6px}
+#hud .keys{flex:1;min-width:200px}
+#hud button{pointer-events:auto}
+button,.btn{background:var(--panel);color:var(--fg);border:1px solid #2b2f55;border-radius:8px;padding:6px 10px;font:inherit;font-size:12px;cursor:pointer}
+button:hover,.btn:hover{border-color:var(--accent)}
+#ov{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;z-index:3;background:radial-gradient(ellipse at 50% 40%,rgba(40,30,90,.45),rgba(3,4,11,.96) 70%);padding:20px}
+#ov.hide{display:none}
+.card{max-width:420px;text-align:center;border:1.5px dashed #3a3f78;border-radius:18px;padding:34px 26px;background:var(--panel)}
+.card.drag{border-color:var(--accent);background:rgba(60,40,120,.4)}
+.card h1{margin:0 0 6px;font-size:28px;letter-spacing:.5px}
+.card p{margin:6px 0 20px;color:var(--muted);font-size:14px;line-height:1.5}
+.big{display:inline-block;background:linear-gradient(135deg,#7b5cff,#d46bff);border:0;border-radius:12px;padding:13px 26px;font-size:16px;font-weight:600;color:#fff;cursor:pointer}
+.big:hover{filter:brightness(1.12)}
+.small{margin-top:14px;font-size:12px;color:var(--muted)}
+#err{color:#ff8fa3;font-size:13px;margin-top:10px;min-height:1em}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud"><b>Drone Show</b><span class="keys">SPACE pause | R restart | F fullscreen | S screenshot | ESC exit fullscreen</span>
+<button id="bPhoto">Photo</button><button id="bPause">Pause</button><button id="bRestart">Restart</button><button id="bFull">Fullscreen</button><button id="bShot">Save</button></div>
+<div id="ov"><div class="card" id="drop">
+<h1>Drone Show</h1>
+<p>Turn your photo into a night-sky drone light show. A swarm launches, spins into a glowing sphere, then morphs into your portrait.</p>
+<label class="big" for="file">Select a photo</label>
+<input id="file" type="file" accept="image/*" hidden>
+<div class="small">or drag and drop an image here. Works best with a clear head-and-shoulders portrait.</div>
+<div id="err"></div></div></div>
+<script>
+(()=>{
+const $=id=>document.getElementById(id);
+const cv=$('c'),ctx=cv.getContext('2d');
+let W=0,H=0,dpr=1,u=0;
+const clamp=(x,a,b)=>x<a?a:x>b?b:x;
+const sm=x=>{x=clamp(x,0,1);return x*x*x*(x*(x*6-15)+10)};
+const lerp=(a,b,t)=>a+(b-a)*t;
+const NB=16,TFIN=12.6;
+
+let M=0,P=null,iw=1,ih=1,hasImg=false,lastImg=null,invert=true,BO=new Uint32Array(NB+1),maxDl=0,cache=null,sdt=.016;
+let t=0,paused=false,last=performance.now(),fw=[],nextFw=3.6,stars=[],city=[];
+
+function resize(){
+  dpr=Math.min(window.devicePixelRatio||1,3);W=innerWidth;H=innerHeight;u=Math.min(W,H);
+  cv.width=Math.round(W*dpr);cv.height=Math.round(H*dpr);cache=null;
+  stars=[];const ns=Math.round(W*H/5500);
+  for(let i=0;i<ns;i++)stars.push({x:Math.random()*W,y:Math.random()*H*.85,r:Math.random()*1.3+.3,p:Math.random()*6.28,s:Math.random()*2+.8});
+  city=[];let x=-10;
+  while(x<W+20){const w=14+Math.random()*34,h=H*(.02+Math.random()*.07);city.push({x,w,h,win:Math.random()*1e6|0});x+=w+Math.random()*4}
+}
+addEventListener('resize',resize);resize();
+
+/* separable box blur (2 passes ~ soft gaussian) */
+function blur(src,w,h,r){
+  let a=new Float32Array(src),b=new Float32Array(src.length);
+  for(let pass=0;pass<2;pass++){
+    for(let y=0;y<h;y++){let s=0;const o=y*w;
+      for(let x=-r;x<=r;x++)s+=a[o+clamp(x,0,w-1)];
+      for(let x=0;x<w;x++){b[o+x]=s/(2*r+1);s+=a[o+clamp(x+r+1,0,w-1)]-a[o+clamp(x-r,0,w-1)]}}
+    for(let x=0;x<w;x++){let s=0;
+      for(let y=-r;y<=r;y++)s+=b[clamp(y,0,h-1)*w+x];
+      for(let y=0;y<h;y++){a[y*w+x]=s/(2*r+1);s+=b[clamp(y+r+1,0,h-1)*w+x]-b[clamp(y-r,0,h-1)*w+x]}}
+  }
+  return a;
+}
+
+/* ---------- photo -> dense, evenly distributed particle targets ---------- */
+function build(img){
+  const MAX=1100,sc0=Math.min(1,MAX/Math.max(img.width,img.height));
+  iw=Math.max(8,Math.round(img.width*sc0));ih=Math.max(8,Math.round(img.height*sc0));
+  const oc=document.createElement('canvas');oc.width=iw;oc.height=ih;
+  const o=oc.getContext('2d',{willReadFrequently:true});o.imageSmoothingQuality='high';o.drawImage(img,0,0,iw,ih);
+  const d=o.getImageData(0,0,iw,ih).data,n=iw*ih;
+  let L=new Float32Array(n);
+  for(let i=0;i<n;i++)L[i]=(.299*d[i*4]+.587*d[i*4+1]+.114*d[i*4+2])/255;
+  // auto levels
+  const hist=new Uint32Array(256);for(let i=0;i<n;i++)hist[L[i]*255|0]++;
+  let c=0,lo=0,hi=255;for(let i=0;i<256;i++){c+=hist[i];if(c>n*.02){lo=i;break}}
+  c=0;for(let i=255;i>=0;i--){c+=hist[i];if(c>n*.02){hi=i;break}}
+  const span=Math.max(10,hi-lo);
+  for(let i=0;i<n;i++)L[i]=clamp((L[i]*255-lo)/span,0,1);
+  // unsharp mask: fine detail (eyes, hair, glasses) pops
+  const Bf=blur(L,iw,ih,Math.max(1,Math.round(iw/260))),Bw=blur(L,iw,ih,Math.max(4,Math.round(iw/70)));
+  for(let i=0;i<n;i++)L[i]=clamp(L[i]+1.3*(L[i]-Bf[i])+.5*(Bf[i]-Bw[i]),0,1);
+  // background brightness from border
+  let bs=0,bc=0;const bw=Math.max(2,iw*.06|0);
+  for(let y=0;y<ih;y++)for(let x=0;x<iw;x++)if(x<bw||x>=iw-bw||y<bw)bs+=L[y*iw+x],bc++;
+  const darkBg=bs/bc<.4,useBright=darkBg!==invert;
+  // sobel edges
+  const E=new Float32Array(n);let emax=1e-6;
+  for(let y=1;y<ih-1;y++)for(let x=1;x<iw-1;x++){
+    const i=y*iw+x;
+    const gx=-L[i-iw-1]-2*L[i-1]-L[i+iw-1]+L[i-iw+1]+2*L[i+1]+L[i+iw+1];
+    const gy=-L[i-iw-1]-2*L[i-iw]-L[i-iw+1]+L[i+iw-1]+2*L[i+iw]+L[i+iw+1];
+    const m=Math.hypot(gx,gy);E[i]=m;if(m>emax)emax=m;
+  }
+  const wt=new Float32Array(n),T=new Float32Array(n);let tot=0;
+  for(let y=0;y<ih;y++)for(let x=0;x<iw;x++){
+    const i=y*iw+x,tone=useBright?L[i]:1-L[i];
+    const ex=(x/iw-.5)*2,ey=(y/ih-.5)*2,r=Math.pow(Math.abs(ex),2.6)+Math.pow(Math.abs(ey),2.6);
+    const mask=1-sm((r-.8)/.3);
+    const e=clamp(E[i]/emax*2.4,0,1);
+    T[i]=tone;wt[i]=mask*(.015+Math.pow(tone,1.35)+.9*e);tot+=wt[i];
+  }
+  const target=W*H>600000?120000:75000,K=target/tot;
+  // pass 1: error-diffusion placement => even, low-noise distribution
+  const cnt=new Uint8Array(n),bk=new Uint8Array(n);M=0;BO.fill(0);
+  for(let y=0;y<ih;y++){
+    let acc=Math.random();
+    for(let k=0;k<iw;k++){
+      const x=(y&1)?iw-1-k:k,i=y*iw+x;
+      acc+=wt[i]*K;const cc=Math.min(8,Math.floor(acc));acc-=cc;
+      if(cc){cnt[i]=cc;M+=cc;const b=clamp(Math.floor((.28+.72*T[i])*NB),0,NB-1);bk[i]=b;BO[b+1]+=cc}
+    }
+  }
+  for(let b=0;b<NB;b++)BO[b+1]+=BO[b];
+  const off=Uint32Array.from(BO.subarray(0,NB));
+  P={tx:new Float32Array(M),ty:new Float32Array(M),dl:new Float32Array(M),r1:new Float32Array(M),r2:new Float32Array(M),
+     rho:new Float32Array(M),sx:new Float32Array(M),sy:new Float32Array(M),sz:new Float32Array(M),X:new Float32Array(M),Y:new Float32Array(M),sv:new Uint32Array(M),V:new Uint8Array(M)};
+  const perm=new Uint32Array(M);for(let i=0;i<M;i++)perm[i]=i;
+  for(let i=M-1;i>0;i--){const j=Math.random()*(i+1)|0,tmp=perm[i];perm[i]=perm[j];perm[j]=tmp}
+  const ga=Math.PI*(3-Math.sqrt(5));maxDl=0;
+  for(let y=0;y<ih;y++)for(let x=0;x<iw;x++){
+    const i=y*iw+x,cc=cnt[i];if(!cc)continue;
+    for(let j=0;j<cc;j++){
+      const p=off[bk[i]]++;
+      P.tx[p]=x+(j+.5+(Math.random()-.5)*.7)/cc;P.ty[p]=y+Math.random();
+      const dl=(y/ih)*1.9+Math.random()*.5;P.dl[p]=dl;if(dl>maxDl)maxDl=dl;
+      P.r1[p]=Math.random();P.r2[p]=Math.random();P.rho[p]=Math.pow(Math.random(),.45);
+      const s=perm[p],yy=1-2*(s+.5)/M,rr=Math.sqrt(1-yy*yy),ph=s*ga;
+      P.sv[p]=s;P.sx[p]=Math.cos(ph)*rr;P.sy[p]=yy;P.sz[p]=Math.sin(ph)*rr;
+    }
+  }
+}
+
+function loadFile(f){
+  if(!f||!f.type.startsWith('image/')){$('err').textContent='Please choose an image file.';return}
+  const url=URL.createObjectURL(f),img=new Image();
+  img.onload=()=>{lastImg=img;start(img)};
+  img.onerror=()=>{$('err').textContent='Could not read that image.'};
+  img.src=url;
+}
+function start(img){build(img);hasImg=true;restart();$('ov').classList.add('hide');$('err').textContent=''}
+function restart(){cache=null;t=0;fw=[];nextFw=3.6;paused=false;$('bPause').textContent='Pause'}
+
+/* ---------- fireworks ---------- */
+const FWC=[[255,190,70],[255,120,50],[90,200,255],[120,255,160],[255,100,150],[210,150,255]];
+function spawnFw(){
+  const left=Math.random()<.5,x=W*(left?.06+Math.random()*.2:.74+Math.random()*.2),y=H*(.07+Math.random()*.28);
+  const col=FWC[Math.random()*FWC.length|0],ring=Math.random()<.4,k=u/700,cnt=ring?34:55;
+  for(let i=0;i<cnt;i++){
+    const a=ring?i/cnt*6.283:Math.random()*6.283,s=(ring?90:30+Math.random()*110)*k;
+    fw.push({x,y,vx:Math.cos(a)*s,vy:Math.sin(a)*s,life:1,dec:.5+Math.random()*.35,g:ring?10:70*k,c:col,ring});
+  }
+}
+function stepFw(dt){
+  nextFw-=dt;if(nextFw<=0&&t>3.4){spawnFw();nextFw=.9+Math.random()*1.4}
+  for(let i=fw.length-1;i>=0;i--){const p=fw[i];p.x+=p.vx*dt;p.y+=p.vy*dt;p.vx*=1-1.2*dt;p.vy=p.vy*(1-1.2*dt)+p.g*dt;p.life-=p.dec*dt;if(p.life<=0)fw.splice(i,1)}
+}
+
+/* ---------- drawing ---------- */
+function stageColor(t){
+  const A=[110,140,255],B=[255,185,235],C=[240,215,255];
+  const m1=sm((t-5.2)/2),m2=sm((t-TFIN-.9)/2.5);
+  return [0,1,2].map(i=>lerp(lerp(A[i],B[i],m1),C[i],m2));
+}
+function frame(dtMs){
+  const dt=Math.min(.05,dtMs/1000);
+  if(!paused){sdt+=(dt-sdt)*.2;t+=sdt*2.2;stepFw(sdt*2.2)}
+  ctx.setTransform(dpr,0,0,dpr,0,0);
+  ctx.globalCompositeOperation='source-over';
+  ctx.fillStyle='#03040b';ctx.fillRect(0,0,W,H);
+  // camera sway eases to zero so the final portrait is pixel-sharp
+  const sw=1-sm((t-TFIN+.1)/2.5);
+  ctx.translate(W/2,H/2);ctx.rotate(Math.sin(t*.3)*.004*sw);ctx.translate(-W/2+Math.sin(t*.5)*W*.006*sw,-H/2+Math.cos(t*.37)*H*.004*sw);
+  const g=ctx.createLinearGradient(0,0,0,H);g.addColorStop(0,'#03040b');g.addColorStop(1,'#0b0d24');ctx.fillStyle=g;ctx.fillRect(-20,-20,W+40,H+40);
+  for(const s of stars){const a=.35+.65*Math.abs(Math.sin(t*s.s+s.p));ctx.fillStyle=`rgba(210,220,255,${a*.8})`;ctx.fillRect(s.x,s.y,s.r,s.r)}
+  const ca=sm(t/2.5);
+  for(const b of city){
+    ctx.fillStyle='#05060f';ctx.fillRect(b.x,H-b.h,b.w,b.h+20);
+    ctx.fillStyle=`rgba(255,210,130,${.45*ca})`;
+    for(let wy=H-b.h+5,k=0;wy<H-4;wy+=7,k++)for(let wx=b.x+3,j=0;wx<b.x+b.w-3;wx+=6,j++)
+      if(((b.win>>((k*5+j)%20))&1)&&((b.win+k*7+j*3)%5>1))ctx.fillRect(wx,wy,2,3);
+  }
+  if(hasImg){
+    if(t>TFIN+maxDl+1.7){
+      if(!cache){cache=document.createElement('canvas');cache.width=cv.width;cache.height=cv.height;const cc=cache.getContext('2d');cc.setTransform(dpr,0,0,dpr,0,0);drawSwarm(cc)}
+      ctx.save();ctx.setTransform(1,0,0,1,0,0);ctx.globalCompositeOperation='lighter';ctx.drawImage(cache,0,0);ctx.restore();
+    }else drawSwarm(ctx);
+  }
+  ctx.globalCompositeOperation='lighter';ctx.lineCap='round';
+  for(const p of fw){const a=clamp(p.life,0,1);ctx.strokeStyle=`rgba(${p.c[0]},${p.c[1]},${p.c[2]},${a})`;ctx.lineWidth=p.ring?2:1.6;
+    ctx.beginPath();ctx.moveTo(p.x,p.y);ctx.lineTo(p.x-p.vx*.04,p.y-p.vy*.04);ctx.stroke()}
+  ctx.globalCompositeOperation='source-over';
+}
+
+function drawSwarm(ctx){
+  const cx=W/2,cy=H*.42,groundY=H*.82,R=u*.2;
+  const fade=sm(t/.8),tilt=.28,ct=Math.cos(tilt),st=Math.sin(tilt),th=t*.4+.6,cth=Math.cos(th),sth=Math.sin(th);
+  const sc=Math.min(W*.86/iw,H*.72/ih),X=P.X,Y=P.Y,hw=iw/2,hh=ih/2;
+  const wobT=t*2.3,tx=P.tx,ty=P.ty,V=P.V,stride=M>90000?4:3;
+  const settled=t>TFIN+maxDl+1.7;
+  for(let i=0;i<M;i++){
+    const e4=sm((t-TFIN-P.dl[i])/1.7);
+    if(e4>=1){X[i]=cx+(tx[i]-hw)*sc;Y[i]=cy+(ty[i]-hh)*sc;V[i]=1;continue}
+    V[i]=(P.sv[i]%stride===0||e4>.04)?1:0;
+    const r1=P.r1[i],r2=P.r2[i];
+    const gx=cx+(r1-.5)*2*u*.3,gy=groundY+(r2-.5)*H*.02;
+    const v=r2,w=u*(.07+.22*(1-v)*(1-v)+.12*Math.exp(-((v-.72)*(v-.72))/.02));
+    const colx=cx+(r1-.5)*2*w+Math.sin(t*2+i*.37)*u*.008,coly=groundY-v*H*.5;
+    const e1=sm((t-.2-r1*1.6)/2.4);
+    let x=lerp(gx,colx,e1),y=lerp(gy,coly,e1);
+    const e2=sm((t-3.4-r2*1.2)/2.4),e3=sm((t-6.2-r1*.9)/1.8);
+    const kv=(.3+.95*P.rho[i])*1.25,k=lerp(kv,1,e3);
+    const turb=(1-e3)*u*.025;
+    const sx=P.sx[i],sy=P.sy[i],sz=P.sz[i];
+    const x3=sx*cth+sz*sth,z0=-sx*sth+sz*cth,y3=sy*ct+z0*st,z3=-sy*st+z0*ct;
+    const pe=1/(1-z3*.12*k);
+    const bx=cx+x3*k*R*pe+Math.sin(wobT+i)*turb,by=cy+y3*k*R*pe+Math.cos(wobT*1.1+i*1.7)*turb;
+    x=lerp(x,bx,e2);y=lerp(y,by,e2);
+    if(e4>0){
+      const fx=cx+(tx[i]-hw)*sc,fy=cy+(ty[i]-hh)*sc;
+      const s=Math.sin(e4*Math.PI)*u*.05*(r1-.5);
+      x=lerp(x,fx,e4)+s;y=lerp(y,fy,e4)+s*.6;
+    }
+    X[i]=x;Y[i]=y;
+  }
+  const gs=sm((t-6.4)/1.6)*(1-sm((t-TFIN-.4)/2.5));
+  ctx.globalCompositeOperation='lighter';
+  if(gs>.01){const gr=ctx.createRadialGradient(cx,cy,R*.2,cx,cy,R*1.7);gr.addColorStop(0,`rgba(255,170,235,${.4*gs})`);gr.addColorStop(1,'rgba(255,170,235,0)');ctx.fillStyle=gr;ctx.fillRect(cx-R*2,cy-R*2,R*4,R*4)}
+  // dots shrink to fine points as the portrait resolves; snap to device pixels when settled
+  const col=stageColor(t),fin=sm((t-TFIN-.9)/3);
+  const size=lerp(Math.max(1.1,u/520*1.5),Math.max(.75,u/1100),fin),snap=settled?dpr:0;
+  for(let b=0;b<NB;b++){
+    const f=.45+.55*b/(NB-1);
+    ctx.fillStyle=`rgba(${col[0]*f|0},${col[1]*f|0},${col[2]*f|0},${(.4+.55*b/(NB-1))*fade})`;
+    ctx.beginPath();
+    if(snap)for(let i=BO[b];i<BO[b+1];i++){if(V[i])ctx.rect(Math.round(X[i]*snap)/snap,Math.round(Y[i]*snap)/snap,size,size)}
+    else for(let i=BO[b];i<BO[b+1];i++){if(V[i])ctx.rect(X[i],Y[i],size,size)}
+    ctx.fill();
+  }
+  ctx.globalCompositeOperation='source-over';
+}
+
+function loop(now){const dt=now-last;last=now;frame(dt);requestAnimationFrame(loop)}
+requestAnimationFrame(loop);
+
+/* ---------- controls ---------- */
+const fileIn=$('file');
+fileIn.addEventListener('change',e=>loadFile(e.target.files[0]));
+$('bPhoto').onclick=()=>{fileIn.value='';fileIn.click()};
+$('bRestart').onclick=restart;
+$('bPause').onclick=togglePause;
+$('bFull').onclick=fs;
+$('bShot').onclick=shot;
+function togglePause(){paused=!paused;$('bPause').textContent=paused?'Play':'Pause'}
+function fs(){if(document.fullscreenElement)document.exitFullscreen();else document.documentElement.requestFullscreen&&document.documentElement.requestFullscreen().catch(()=>{})}
+function shot(){cv.toBlob(b=>{const a=document.createElement('a');a.href=URL.createObjectURL(b);a.download='drone_show.png';a.click()})}
+addEventListener('keydown',e=>{
+  if(e.code==='Space'){e.preventDefault();togglePause()}
+  else if(e.key==='r'||e.key==='R')restart();
+  else if(e.key==='f'||e.key==='F')fs();
+  else if(e.key==='s'||e.key==='S')shot();
+});
+const drop=$('drop');
+['dragenter','dragover'].forEach(n=>addEventListener(n,e=>{e.preventDefault();drop.classList.add('drag')}));
+['dragleave','drop'].forEach(n=>addEventListener(n,e=>{e.preventDefault();drop.classList.remove('drag')}));
+addEventListener('drop',e=>{e.preventDefault();loadFile(e.dataTransfer.files[0])});
+})();
+</script>
+</body>
+</html>
